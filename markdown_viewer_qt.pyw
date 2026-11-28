@@ -1099,6 +1099,9 @@ class MarkdownViewerQt(QMainWindow):
             QScrollBar::handle:horizontal {{ background: {colors['scroll']}; min-width: 36px; border-radius: 4px; }}
             QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {{ width: 0px; }}
             #dialogTitle {{ font-size: 16pt; font-weight: 700; color: {colors['text']}; }}
+            QLabel {{ color: {colors['text']}; }}
+            QCheckBox, QRadioButton, QGroupBox {{ color: {colors['text']}; }}
+            QComboBox QAbstractItemView {{ background: {colors['panel']}; color: {colors['text']}; border: 1px solid {colors['border']}; selection-background-color: {colors['brand']}; selection-color: #FFFFFF; }}
             QDialog {{ background: {colors['app']}; color: {colors['text']}; }}
             QLineEdit, QComboBox {{ background: {colors['panel']}; color: {colors['text']}; border: 1px solid {colors['border']}; padding: 8px; border-radius: 7px; }}
             QLineEdit:focus, QComboBox:focus {{ border: 2px solid {colors['brand']}; }}
