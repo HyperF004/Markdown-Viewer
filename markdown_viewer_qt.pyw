@@ -10,7 +10,7 @@ import urllib.request
 from pathlib import Path
 
 import markdown
-from PySide6.QtCore import Property, QEasingCurve, QPropertyAnimation, QThread, Qt, Signal
+from PySide6.QtCore import Property, QEasingCurve, QPropertyAnimation, QRect, QSize, QThread, Qt, Signal
 from PySide6.QtGui import QAction, QColor, QFont, QIcon, QPainter, QTextCursor
 from PySide6.QtWidgets import (
     QApplication,
@@ -42,7 +42,18 @@ from PySide6.QtWidgets import (
 
 APP_NAME = "Markdown Viewer"
 APP_DIR = Path(__file__).resolve().parent
-ICON_PATH = APP_DIR / "assets" / "markdown-viewer.ico"
+
+
+def asset_path(name):
+    """Resolve bundled assets both from source and from a frozen build."""
+    for base in (APP_DIR, Path(getattr(sys, "_MEIPASS", APP_DIR))):
+        candidate = base / "assets" / name
+        if candidate.exists():
+            return candidate
+    return APP_DIR / "assets" / name
+
+
+ICON_PATH = asset_path("markdown-viewer.ico")
 CONFIG_DIR = Path(os.environ.get("APPDATA", str(APP_DIR))) / "MarkdownViewer"
 CONFIG_PATH = CONFIG_DIR / "settings.json"
 DEEPSEEK_URL = "https://api.deepseek.com/chat/completions"
@@ -125,6 +136,83 @@ def text_chunks(value, limit=3600):
     if current:
         chunks.append(current)
     return chunks
+
+
+class LineNumberArea(QWidget):
+    """Thin gutter painted by the editor it belongs to."""
+
+    def __init__(self, editor):
+        super().__init__(editor)
+        self.editor = editor
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+
+    def sizeHint(self):
+        return QSize(self.editor.gutter_width(), 0)
+
+    def paintEvent(self, event):
+        self.editor.paint_gutter(event)
+
+
+class SourceEditor(QPlainTextEdit):
+    """Read-only Markdown source view with a line-number gutter."""
+
+    PADDING = 14
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.gutter_color = QColor("#6E6E73")
+        self.gutter = LineNumberArea(self)
+        self.setViewportMargins(self.gutter_width(), self.PADDING, self.PADDING, self.PADDING)
+        self.blockCountChanged.connect(self.refresh_gutter)
+        self.updateRequest.connect(self.sync_gutter)
+        self.refresh_gutter()
+
+    def gutter_width(self):
+        digits = max(2, len(str(max(1, self.blockCount()))))
+        return self.PADDING + self.fontMetrics().horizontalAdvance("9") * digits + 16
+
+    def set_gutter_color(self, color):
+        self.gutter_color = QColor(color)
+        self.gutter.update()
+
+    def refresh_gutter(self, *_args):
+        self.setViewportMargins(self.gutter_width(), self.PADDING, self.PADDING, self.PADDING)
+        self.sync_gutter()
+
+    def sync_gutter(self, rect=None, dy=0):
+        if rect is not None and dy:
+            self.gutter.scroll(0, dy)
+        else:
+            self.gutter.update()
+        if rect is not None and rect.contains(self.viewport().rect()):
+            self.refresh_gutter()
+
+    def set_gutter_geometry(self):
+        viewport = self.viewport().geometry()
+        self.gutter.setGeometry(QRect(self.contentsRect().left(), viewport.top(), self.gutter_width(), viewport.height()))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.set_gutter_geometry()
+
+    def paint_gutter(self, event):
+        painter = QPainter(self.gutter)
+        painter.setPen(self.gutter_color)
+        painter.setFont(self.font())
+        block = self.firstVisibleBlock()
+        number = block.blockNumber()
+        offset = self.contentOffset()
+        top = self.blockBoundingGeometry(block).translated(offset).top()
+        bottom = top + self.blockBoundingRect(block).height()
+        width = self.gutter.width() - 16
+        height = self.fontMetrics().height()
+        while block.isValid() and top <= event.rect().bottom():
+            if block.isVisible() and bottom >= event.rect().top():
+                painter.drawText(0, int(top), width, height, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, str(number + 1))
+            block = block.next()
+            top = bottom
+            bottom = top + self.blockBoundingRect(block).height()
+            number += 1
 
 
 class MacSwitch(QAbstractButton):
@@ -292,8 +380,12 @@ class MarkdownViewerQt(QMainWindow):
         self.current_path = None
         self.translation_worker = None
         self.syncing = False
-        self.source_width = 0
         self.settings = self.load_settings()
+        self.source_width = int(self.settings.get("source_width") or 0)
+        self.sidebar_width = int(self.settings.get("sidebar_width") or 0) or 380
+        self.source_visible = bool(self.settings.get("source_visible", False))
+        self.sidebar_visible = bool(self.settings.get("sidebar_visible", False))
+        self.panes_applied = False
         self.dark_mode = self.settings.get("theme", "light") == "dark"
         self.setWindowTitle(f"{APP_NAME} Qt Preview")
         self.setMinimumSize(1040, 660)
@@ -303,7 +395,8 @@ class MarkdownViewerQt(QMainWindow):
         self.build_ui()
         self.build_menu()
         self.apply_styles()
-        self.set_markdown("# 欢迎使用 Markdown Viewer\n\n这是全新 Qt 界面预览版。打开 Markdown 文件即可预览与翻译。")
+        self.set_markdown("")
+        self.apply_pane_visibility()
         if initial_path:
             self.open_path(initial_path)
 
@@ -332,7 +425,7 @@ class MarkdownViewerQt(QMainWindow):
         self.status.setObjectName("status")
         content_layout.addWidget(self.status)
 
-        self.source = QPlainTextEdit()
+        self.source = SourceEditor()
         self.source.setObjectName("sourceEditor")
         self.source.setMinimumWidth(0)
         self.source.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
@@ -411,7 +504,6 @@ class MarkdownViewerQt(QMainWindow):
         self.translation = QTextBrowser()
         self.translation.setObjectName("translationPane")
         self.translation.setFont(QFont("Microsoft YaHei UI", 10))
-        self.translation.setHtml("<p>选中原文后点击“翻译”，或切换到“全文”。</p>")
         side.addWidget(self.translation, 1)
         self.splitter.addWidget(content)
         self.splitter.addWidget(self.sidebar)
@@ -492,7 +584,8 @@ class MarkdownViewerQt(QMainWindow):
             QMenu {{ background: {colors['menu']}; color: {colors['text']}; border: 1px solid {colors['border']}; padding: 5px; }}
             QMenu::item {{ color: {colors['text']}; padding: 7px 26px 7px 12px; border-radius: 5px; }}
             QMenu::item:selected {{ background: {colors['mode_checked']}; color: {colors['brand_hover']}; }}
-            #sourceEditor, #previewPane, #translationPane {{ background: {colors['panel']}; color: {colors['text']}; border: 1px solid {colors['border']}; border-radius: 22px; padding: 14px; selection-background-color: #275D9B; }}
+            #previewPane, #translationPane {{ background: {colors['panel']}; color: {colors['text']}; border: 1px solid {colors['border']}; border-radius: 22px; padding: 14px; selection-background-color: #275D9B; }}
+            #sourceEditor {{ background: {colors['panel']}; color: {colors['text']}; border: 1px solid {colors['border']}; border-radius: 22px; selection-background-color: #275D9B; }}
             #sidebar {{ background: {colors['sidebar']}; border: 1px solid {colors['border']}; border-radius: 28px; }}
             QSplitter::handle {{ background: transparent; width: 5px; }}
             QSplitter::handle:hover {{ background: {colors['brand_hover']}; }}
@@ -526,6 +619,7 @@ class MarkdownViewerQt(QMainWindow):
             QPushButton#primary {{ background: {colors['brand']}; color: white; border: none; border-radius: 7px; padding: 8px 17px; }}
             QToolTip {{ background: {colors['menu']}; color: {colors['text']}; border: 1px solid {colors['border']}; padding: 4px; }}
         """)
+        self.source.set_gutter_color(colors["muted"])
         self.apply_window_chrome()
 
     def apply_window_chrome(self):
@@ -547,6 +641,9 @@ class MarkdownViewerQt(QMainWindow):
     def showEvent(self, event):
         super().showEvent(event)
         self.apply_window_chrome()
+        if not self.panes_applied:
+            self.panes_applied = True
+            self.apply_pane_visibility()
 
     def set_dark_mode(self, enabled):
         self.dark_mode = enabled
@@ -596,7 +693,7 @@ class MarkdownViewerQt(QMainWindow):
             settings["api_key"] = unprotect_secret(settings.get("api_key", ""))
             return settings
         except (OSError, json.JSONDecodeError):
-            return {"model": MODELS[0], "api_key": ""}
+            return {"model": MODELS[0], "api_key": "", "theme": "light", "source_visible": False, "sidebar_visible": False}
 
     def save_settings(self):
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)
@@ -661,23 +758,53 @@ class MarkdownViewerQt(QMainWindow):
         self.progress_label.hide()
         self.translate_button.setEnabled(True)
 
+    def apply_pane_visibility(self, persist=False):
+        self.set_source_visible(self.source_visible, persist=persist)
+        self.set_sidebar_visible(self.sidebar_visible, persist=persist)
+
+    def set_source_visible(self, visible, persist=False):
+        if visible:
+            self.source.show()
+            total = self.content_splitter.width() or sum(self.content_splitter.sizes()) or 1000
+            width = self.source_width or max(320, total // 3)
+            self.content_splitter.setSizes([width, max(1, total - width)])
+        else:
+            sizes = self.content_splitter.sizes()
+            if sizes and sizes[0] > 0:
+                self.source_width = sizes[0]
+            self.source.hide()
+        self.source_visible = visible
+        self.source_action.setText("隐藏源码栏" if visible else "显示源码栏")
+        if persist:
+            self.settings["source_visible"] = visible
+            if self.source_width:
+                self.settings["source_width"] = int(self.source_width)
+            self.save_settings()
+
+    def set_sidebar_visible(self, visible, persist=False):
+        if visible:
+            self.sidebar.show()
+            total = self.splitter.width() or sum(self.splitter.sizes()) or 1300
+            width = self.sidebar_width or 380
+            self.splitter.setSizes([max(1, total - width), width])
+        else:
+            sizes = self.splitter.sizes()
+            if sizes and sizes[1] > 0:
+                self.sidebar_width = sizes[1]
+            self.sidebar.hide()
+        self.sidebar_visible = visible
+        self.sidebar_action.setText("隐藏翻译栏" if visible else "显示翻译栏")
+        if persist:
+            self.settings["sidebar_visible"] = visible
+            if self.sidebar_width:
+                self.settings["sidebar_width"] = int(self.sidebar_width)
+            self.save_settings()
+
     def toggle_sidebar(self):
-        visible = self.sidebar.isVisible()
-        self.sidebar.setVisible(not visible)
-        self.sidebar_action.setText("显示翻译栏" if visible else "隐藏翻译栏")
+        self.set_sidebar_visible(not self.sidebar_visible, persist=True)
 
     def toggle_source(self):
-        visible = self.source.isVisible()
-        if visible:
-            self.source_width = self.content_splitter.sizes()[0]
-            self.source.hide()
-            self.source_action.setText("显示源码栏")
-            return
-        self.source.show()
-        total = sum(self.content_splitter.sizes())
-        source_width = self.source_width or max(320, total // 3)
-        self.content_splitter.setSizes([source_width, max(1, total - source_width)])
-        self.source_action.setText("隐藏源码栏")
+        self.set_source_visible(not self.source_visible, persist=True)
 
 
 def main():

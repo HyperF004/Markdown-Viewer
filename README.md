@@ -15,6 +15,8 @@
 - 原文 / 译文滚动联动
 - 可持久化的浅色 / 深色模式（覆盖全部界面元素，Windows 原生标题栏同步切换）
 - 右侧译文栏显示 / 隐藏，源码栏显示 / 隐藏（隐藏后预览区自动扩展，恢复时还原宽度）
+- 源码栏行号（随文档自动扩宽，深浅色自适应）
+- 源码栏 / 译文栏的显示状态持久化（默认两者都隐藏，仅显示预览）
 - 苹果风格自绘跟随滚动开关（绿色 / 灰色 + 180ms 缓动动画）
 - 圆角卡片式界面：22px / 28px 圆角、统一留白与配色、分段式模式按钮、细半透明滚动条
 
@@ -39,7 +41,7 @@
 release-qt\MarkdownViewerQtPreviewSetup.exe
 ```
 
-SHA-256：`A4F92394B4C246D68FAAC9F2A62004D63F7058D8E373CDE408277C0ECB50AE9E`
+SHA-256：`28C75AC01D79BE9390CB86F31D39EA6A4CEB0255180F87CE0766C96CAB13109E`
 
 Qt Preview 安装器使用独立的 App ID / ProgID，可与旧 Tk 版并存安装，互不覆盖。
 
@@ -75,6 +77,8 @@ This is the **preview release** of the Qt migration from the former Tkinter edit
 - Bidirectional scroll sync between original and translation
 - Persistent light / dark mode (applied across the whole UI, syncing the Windows native title bar)
 - Show / hide the right-side translation panel, and show / hide the source pane (the preview expands when hidden and restores its width on return)
+- Line numbers in the source pane (auto-widening, theme-aware)
+- Persisted source / translation pane visibility (both hidden by default, preview only)
 - Apple-style self-drawn follow-scroll switch (green / gray with 180 ms easing animation)
 - Rounded card UI: 22px / 28px corner radii, unified spacing and colors, segmented mode buttons, slim translucent scrollbars
 
@@ -99,7 +103,7 @@ Dependencies: PySide6 6.11.1, Markdown 3.10.3.
 release-qt\MarkdownViewerQtPreviewSetup.exe
 ```
 
-SHA-256: `A4F92394B4C246D68FAAC9F2A62004D63F7058D8E373CDE408277C0ECB50AE9E`
+SHA-256: `28C75AC01D79BE9390CB86F31D39EA6A4CEB0255180F87CE0766C96CAB13109E`
 
 The Qt Preview installer uses an independent App ID / ProgID, so it can be installed alongside the archived Tk edition without overwriting it.
 

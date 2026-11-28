@@ -19,7 +19,7 @@ APP_EXE = "MarkdownViewerQtPreview.exe"
 APP_ID = "MarkdownViewerQtPreview"
 PROG_ID = "MarkdownViewerQtPreview.Document"
 PUBLISHER = "HyperF004"
-VERSION = "0.1.1"
+VERSION = "0.1.2"
 MARKER_FILE = ".markdown-viewer-install"
 EXTENSIONS = (".md", ".markdown", ".mdown", ".mkd")
 
