@@ -4,24 +4,26 @@
 
 ## 功能
 
-- Markdown 文件打开与 HTML 预览
+- Markdown 文件打开与 HTML 预览，相对路径图片、内链锚点、外链均可用
+- 文档目录（TOC）侧栏，点击跳转到对应标题
+- Ctrl+F 全文搜索：命中计数 + 全部高亮 + 上下跳转
+- 代码块语法高亮（Pygments，浅色 friendly / 深色 monokai）
 - DeepSeek API 配置（API Key 存于 `%APPDATA%\MarkdownViewer\settings.json`，Windows DPAPI 加密保护）
-- 选中 / 全文翻译，翻译进度反馈
+- 选中 / 全文翻译，8 种目标语言可选，翻译进度反馈
+- 翻译支持 3 路并发、随时取消、429/5xx 指数退避重试，并按内容哈希做本地缓存（重复翻译不再消耗 token）
 - 译文按 Markdown 样式渲染
 - 原文 / 译文滚动联动
-- 可持久化的浅色 / 深色模式（覆盖全部界面元素，Windows 原生标题栏同步切换）
-- 右侧译文栏、源码栏可独立显示 / 隐藏（隐藏后预览区自动扩展，恢复时还原宽度；状态持久化，默认两栏都隐藏）
+- 可持久化的浅色 / 深色模式（覆盖全部界面元素，Windows 原生标题栏同步切换；切换后已加载内容立即重绘）
+- 目录栏、译文栏、源码栏可独立显示 / 隐藏（隐藏后预览区自动扩展，恢复时还原宽度；状态持久化，默认全部隐藏）
 - 源码栏行号（随文档自动扩宽，深浅色自适应）
 - 苹果风格自绘跟随滚动开关（绿色 / 灰色 + 180ms 缓动动画）
 - 圆角卡片式界面：22px / 28px 圆角、统一留白与配色、分段式模式按钮、细半透明滚动条
 
 **尚未实现（计划中）：**
 
-- 目标语言选择
-- 搜索与文档目录
 - 源码 / 预览 / 分屏切换
-- 完整的图片与链接渲染
-- 翻译分段并发与更精细的滚动对齐
+- 导出 PDF / 图片
+- 拖拽打开与最近文件
 - 右键菜单
 
 ## 运行
@@ -36,7 +38,7 @@
 release-qt\MarkdownViewerSetup.exe
 ```
 
-SHA-256：`DEFE70541B33B2F11677C0BA7139621C1C6A612B0B0F1D1791F3A3A00FAE1335`
+SHA-256：`16CDC944E7B33773DDBFDA7C9F57F31AABE61B010D47FC4912E55AEA5D5E1911`
 
 安装器使用独立的 App ID / ProgID（`MarkdownViewer` / `MarkdownViewer.Document`），默认安装到 `%LOCALAPPDATA%\Programs\Markdown Viewer`，并注册 `.md` `.markdown` `.mdown` `.mkd` 文件关联、桌面与开始菜单快捷方式。支持静默安装：
 
@@ -66,24 +68,26 @@ A Qt (PySide6) based Windows Markdown reader with built-in DeepSeek bilingual tr
 
 ## Features
 
-- Markdown file opening with HTML preview
+- Markdown preview with working relative-path images, in-document anchors, and external links
+- Document outline (TOC) pane with jump-to-heading
+- Ctrl+F search: match count, highlight all, next / previous
+- Syntax-highlighted code blocks (Pygments; friendly for light, monokai for dark)
 - DeepSeek API configuration (API Key stored in `%APPDATA%\MarkdownViewer\settings.json`, protected with Windows DPAPI)
-- Selection / full-document translation with progress feedback
+- Selection / full-document translation into 8 target languages, with progress feedback
+- Translation runs 3-way concurrent, is cancellable at any time, retries 429/5xx with exponential backoff, and caches by content hash (re-translating costs nothing)
 - Translation result rendered as Markdown
 - Bidirectional scroll sync between original and translation
-- Persistent light / dark mode (applied across the whole UI, syncing the Windows native title bar)
-- Independently show / hide the translation panel and the source pane (the preview expands when hidden and restores its width on return; visibility is persisted, both hidden by default)
+- Persistent light / dark mode (applied across the whole UI, syncing the Windows native title bar; already-rendered content re-flows immediately on switch)
+- Independently show / hide the TOC, translation, and source panes (the preview expands when hidden and restores widths on return; visibility is persisted, all hidden by default)
 - Line numbers in the source pane (auto-widening, theme-aware)
 - Apple-style self-drawn follow-scroll switch (green / gray with 180 ms easing animation)
 - Rounded card UI: 22px / 28px corner radii, unified spacing and colors, segmented mode buttons, slim translucent scrollbars
 
 **Not yet implemented (planned):**
 
-- Target language selection
-- Search and document TOC
 - Source / preview / split view switching
-- Full image and link rendering
-- Chunked concurrent translation with finer scroll alignment
+- PDF / image export
+- Drag-and-drop opening and recent files
 - Context menu
 
 ## Run
@@ -98,7 +102,7 @@ Dependencies: PySide6 6.11.1, Markdown 3.10.3.
 release-qt\MarkdownViewerSetup.exe
 ```
 
-SHA-256: `DEFE70541B33B2F11677C0BA7139621C1C6A612B0B0F1D1791F3A3A00FAE1335`
+SHA-256: `16CDC944E7B33773DDBFDA7C9F57F31AABE61B010D47FC4912E55AEA5D5E1911`
 
 The installer uses its own App ID / ProgID (`MarkdownViewer` / `MarkdownViewer.Document`), installs to `%LOCALAPPDATA%\Programs\Markdown Viewer`, and registers `.md` `.markdown` `.mdown` `.mkd` file associations plus desktop and Start menu shortcuts. Silent install is supported:
 

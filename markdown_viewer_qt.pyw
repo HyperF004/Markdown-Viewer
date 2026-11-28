@@ -1,17 +1,50 @@
 import argparse
 import base64
+import concurrent.futures
 import ctypes
 import ctypes.wintypes
+import hashlib
+import html as html_module
 import json
 import os
+import re
 import sys
+import threading
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
 
 import markdown
-from PySide6.QtCore import Property, QEasingCurve, QPropertyAnimation, QRect, QSize, QThread, Qt, Signal
-from PySide6.QtGui import QAction, QColor, QFont, QIcon, QPainter, QTextCursor
+from markdown.extensions.toc import TocExtension, slugify_unicode
+from pygments import highlight as pygments_highlight
+from pygments.formatters import HtmlFormatter
+from pygments.lexers import TextLexer, get_lexer_by_name
+from pygments.util import ClassNotFound
+from PySide6.QtCore import (
+    Property,
+    QEasingCurve,
+    QEvent,
+    QPropertyAnimation,
+    QRect,
+    QSize,
+    QThread,
+    Qt,
+    QUrl,
+    Signal,
+)
+from PySide6.QtGui import (
+    QAction,
+    QColor,
+    QDesktopServices,
+    QFont,
+    QIcon,
+    QKeySequence,
+    QPainter,
+    QTextCharFormat,
+    QTextCursor,
+    QTextDocument,
+)
 from PySide6.QtWidgets import (
     QApplication,
     QAbstractButton,
@@ -34,7 +67,10 @@ from PySide6.QtWidgets import (
     QStyle,
     QStyleFactory,
     QTextBrowser,
+    QTextEdit,
     QToolButton,
+    QTreeWidget,
+    QTreeWidgetItem,
     QVBoxLayout,
     QWidget,
 )
@@ -73,8 +109,69 @@ COLORS = {
 }
 
 
-def markdown_html(value):
-    return markdown.markdown(value, extensions=("fenced_code", "tables", "sane_lists", "nl2br"))
+PYGMENTS_STYLE = {"light": "friendly", "dark": "monokai"}
+CODE_BG = {"light": "#F4F4F6", "dark": "#232325"}
+
+FENCE_RE = re.compile(r"<pre><code(?: class=\"language-([^\"]+)\")?>(.*?)</code></pre>", re.S)
+
+
+def _escape_spaces(line):
+    """HTML collapses runs of spaces; code blocks must keep them."""
+    out, in_tag = [], False
+    for char in line:
+        if char == "<":
+            in_tag = True
+        elif char == ">":
+            in_tag = False
+        if char == " " and not in_tag:
+            out.append("&nbsp;")
+        else:
+            out.append(char)
+    return "".join(out)
+
+
+def _code_block(match, dark):
+    """Render a fenced block as a table: Qt paints block backgrounds per line,
+    so only a table cell gives one continuous background."""
+    language = (match.group(1) or "").lower()
+    source = html_module.unescape(match.group(2))
+    style = PYGMENTS_STYLE["dark" if dark else "light"]
+    try:
+        lexer = get_lexer_by_name(language, stripall=False) if language else TextLexer()
+    except ClassNotFound:
+        lexer = TextLexer()
+    try:
+        marked = pygments_highlight(
+            source, lexer, HtmlFormatter(nowrap=True, noclasses=True, style=style)
+        )
+    except Exception:  # noqa: BLE001 - never break rendering over a lexer hiccup
+        marked = html_module.escape(source)
+    lines = [_escape_spaces(line) for line in marked.rstrip("\n").split("\n")]
+    body = "<br>".join(lines)
+    return (
+        f'<table width="100%" cellspacing="0" cellpadding="10" bgcolor="{CODE_BG["dark" if dark else "light"]}">'
+        f'<tr><td><span style="font-family: Consolas, \'Cascadia Mono\', monospace; '
+        f'font-size: 9pt;">{body}</span></td></tr></table>'
+    )
+
+
+def render_markdown(value, dark=False):
+    """Convert Markdown to HTML with TOC ids and highlighted code blocks."""
+    converter = markdown.Markdown(
+        extensions=[
+            "fenced_code",
+            "tables",
+            "sane_lists",
+            TocExtension(slugify=slugify_unicode, toc_depth="1-4", anchorlink=False),
+        ]
+    )
+    html = converter.convert(value)
+    html = FENCE_RE.sub(lambda match: _code_block(match, dark), html)
+    return html, list(getattr(converter, "toc_tokens", []))
+
+
+def markdown_html(value, dark=False):
+    return render_markdown(value, dark)[0]
 
 
 class DataBlob(ctypes.Structure):
@@ -277,30 +374,136 @@ class MacSwitch(QAbstractButton):
         painter.end()
 
 
+class TranslationCache:
+    """Small on-disk cache so re-translating the same text costs nothing."""
+
+    LIMIT = 2000
+
+    def __init__(self, path):
+        self.path = Path(path)
+        self.lock = threading.Lock()
+        self.data = {}
+        try:
+            self.data = json.loads(self.path.read_text(encoding="utf-8"))
+            if not isinstance(self.data, dict):
+                self.data = {}
+        except (OSError, ValueError):
+            self.data = {}
+
+    @staticmethod
+    def key(language, model, quality, text):
+        raw = "\x00".join((language, model, quality, text)).encode("utf-8")
+        return hashlib.sha256(raw).hexdigest()
+
+    def get(self, key):
+        with self.lock:
+            return self.data.get(key)
+
+    def put(self, key, value):
+        with self.lock:
+            self.data[key] = value
+            if len(self.data) > self.LIMIT:
+                for stale in list(self.data)[: len(self.data) - self.LIMIT]:
+                    self.data.pop(stale, None)
+
+    def save(self):
+        with self.lock:
+            snapshot = dict(self.data)
+        try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            temp = self.path.with_suffix(".tmp")
+            temp.write_text(json.dumps(snapshot, ensure_ascii=False), encoding="utf-8")
+            os.replace(temp, self.path)
+        except OSError:
+            pass
+
+
 class TranslationWorker(QThread):
     progress = Signal(int, int)
     completed = Signal(str)
     failed = Signal(str)
+    cancelled = Signal()
 
-    def __init__(self, chunks, language, api_key, model, quality):
+    MAX_WORKERS = 3
+    RETRIES = 3
+
+    def __init__(self, chunks, language, api_key, model, quality, cache=None):
         super().__init__()
         self.chunks = chunks
         self.language = language
         self.api_key = api_key
         self.model = model
         self.quality = quality
+        self.cache = cache
+        self.stop_requested = False
+
+    def cancel(self):
+        self.stop_requested = True
 
     def run(self):
+        results = [""] * len(self.chunks)
         try:
-            translated = []
-            for index, chunk in enumerate(self.chunks, start=1):
-                translated.append(self.translate_chunk(chunk))
-                self.progress.emit(index, len(self.chunks))
-            self.completed.emit("\n\n".join(translated))
-        except Exception as exc:
-            self.failed.emit(str(exc))
+            with concurrent.futures.ThreadPoolExecutor(max_workers=self.MAX_WORKERS) as pool:
+                futures = {
+                    pool.submit(self.translate_chunk, chunk): index
+                    for index, chunk in enumerate(self.chunks)
+                }
+                done = 0
+                for future in concurrent.futures.as_completed(futures):
+                    if self.stop_requested:
+                        for pending in futures:
+                            pending.cancel()
+                        self.cancelled.emit()
+                        return
+                    results[futures[future]] = future.result()
+                    done += 1
+                    self.progress.emit(done, len(self.chunks))
+        except Exception as exc:  # noqa: BLE001 - surfaced to the UI
+            if self.stop_requested:
+                self.cancelled.emit()
+            else:
+                self.failed.emit(str(exc))
+            return
+        if self.stop_requested:
+            self.cancelled.emit()
+            return
+        if self.cache is not None:
+            self.cache.save()
+        self.completed.emit("\n\n".join(part for part in results if part))
 
     def translate_chunk(self, value):
+        key = None
+        if self.cache is not None:
+            key = TranslationCache.key(self.language, self.model, self.quality, value)
+            cached = self.cache.get(key)
+            if cached:
+                return cached
+        result = self.request_with_retry(value)
+        if self.cache is not None and key:
+            self.cache.put(key, result)
+        return result
+
+    def request_with_retry(self, value):
+        delay = 1.0
+        last_error = None
+        for attempt in range(self.RETRIES):
+            if self.stop_requested:
+                raise RuntimeError("已取消")
+            try:
+                return self.request(value)
+            except urllib.error.HTTPError as exc:
+                if exc.code not in (429, 500, 502, 503, 504):
+                    detail = exc.read().decode("utf-8", errors="replace")
+                    raise RuntimeError(detail or f"HTTP Error {exc.code}") from exc
+                last_error = f"HTTP {exc.code}"
+            except (urllib.error.URLError, TimeoutError) as exc:
+                last_error = str(exc)
+            if attempt < self.RETRIES - 1:
+                time.sleep(delay)
+                delay *= 2
+        raise RuntimeError(f"翻译请求失败：{last_error}")
+
+    def request(self, value):
         fast = self.quality == "快速翻译"
         system = (
             "You are a fast translation engine. Translate directly and accurately. "
@@ -323,12 +526,8 @@ class TranslationWorker(QThread):
             headers={"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"},
             method="POST",
         )
-        try:
-            with urllib.request.urlopen(request, timeout=50) as response:
-                result = json.loads(response.read().decode("utf-8"))
-        except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace")
-            raise RuntimeError(detail or f"HTTP Error {exc.code}") from exc
+        with urllib.request.urlopen(request, timeout=50) as response:
+            result = json.loads(response.read().decode("utf-8"))
         return result["choices"][0]["message"]["content"].strip()
 
 
@@ -378,13 +577,18 @@ class MarkdownViewerQt(QMainWindow):
     def __init__(self, initial_path=None):
         super().__init__()
         self.current_path = None
+        self.current_markdown = None
+        self.translation_html = ""
+        self.translate_language = LANGUAGES[0]
         self.translation_worker = None
         self.syncing = False
         self.settings = self.load_settings()
         self.source_width = int(self.settings.get("source_width") or 0)
         self.sidebar_width = int(self.settings.get("sidebar_width") or 0) or 380
+        self.toc_width = 200
         self.source_visible = bool(self.settings.get("source_visible", False))
         self.sidebar_visible = bool(self.settings.get("sidebar_visible", False))
+        self.toc_visible = bool(self.settings.get("toc_visible", False))
         self.panes_applied = False
         self.dark_mode = self.settings.get("theme", "light") == "dark"
         self.setWindowTitle(APP_NAME)
@@ -420,11 +624,18 @@ class MarkdownViewerQt(QMainWindow):
         content.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
         content_layout = QVBoxLayout(content)
         content_layout.setContentsMargins(14, 14, 14, 0)
+        content_layout.addWidget(self.build_search_bar())
         content_layout.addWidget(self.content_splitter, 1)
         self.status = QLabel("就绪")
         self.status.setObjectName("status")
         content_layout.addWidget(self.status)
 
+        self.toc = QTreeWidget()
+        self.toc.setObjectName("tocPane")
+        self.toc.setHeaderHidden(True)
+        self.toc.setMinimumWidth(180)
+        self.toc.setUniformRowHeights(True)
+        self.toc.itemClicked.connect(self.jump_to_heading)
         self.source = SourceEditor()
         self.source.setObjectName("sourceEditor")
         self.source.setMinimumWidth(0)
@@ -436,12 +647,16 @@ class MarkdownViewerQt(QMainWindow):
         self.preview.setObjectName("previewPane")
         self.preview.setMinimumWidth(0)
         self.preview.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
-        self.preview.setOpenExternalLinks(True)
+        self.preview.setOpenExternalLinks(False)
+        self.preview.anchorClicked.connect(self.handle_link)
         self.preview.setFont(QFont("Microsoft YaHei UI", 10))
+        self.content_splitter.addWidget(self.toc)
         self.content_splitter.addWidget(self.source)
         self.content_splitter.addWidget(self.preview)
-        self.content_splitter.setStretchFactor(0, 1)
-        self.content_splitter.setStretchFactor(1, 2)
+        self.content_splitter.setStretchFactor(0, 0)
+        self.content_splitter.setStretchFactor(1, 1)
+        self.content_splitter.setStretchFactor(2, 2)
+        self.content_splitter.setSizes([0, 0, 900])
 
         self.sidebar = QFrame()
         self.sidebar.setObjectName("sidebar")
@@ -486,6 +701,17 @@ class MarkdownViewerQt(QMainWindow):
         quality.addStretch()
         side.addLayout(quality)
 
+        language_row = QHBoxLayout()
+        language_label = QLabel("译为")
+        language_label.setObjectName("muted")
+        language_row.addWidget(language_label)
+        self.language_box = QComboBox()
+        self.language_box.addItems(LANGUAGES)
+        self.language_box.setCurrentText(self.settings.get("target_language", LANGUAGES[0]))
+        self.language_box.currentTextChanged.connect(self.remember_language)
+        language_row.addWidget(self.language_box, 1)
+        side.addLayout(language_row)
+
         self.translate_button = QPushButton("翻译")
         self.translate_button.setObjectName("translate")
         self.translate_button.clicked.connect(self.translate_current)
@@ -515,6 +741,95 @@ class MarkdownViewerQt(QMainWindow):
         self.preview.verticalScrollBar().valueChanged.connect(lambda value: self.sync_scroll(self.preview, self.translation, value))
         self.translation.verticalScrollBar().valueChanged.connect(lambda value: self.sync_scroll(self.translation, self.active_content(), value))
 
+    def build_search_bar(self):
+        self.search_bar = QFrame()
+        self.search_bar.setObjectName("searchBar")
+        row = QHBoxLayout(self.search_bar)
+        row.setContentsMargins(10, 5, 8, 5)
+        row.setSpacing(6)
+        self.search_input = QLineEdit()
+        self.search_input.setObjectName("searchInput")
+        self.search_input.setPlaceholderText("搜索文档内容")
+        self.search_input.returnPressed.connect(self.find_next)
+        self.search_input.installEventFilter(self)
+        row.addWidget(self.search_input, 1)
+        self.search_count = QLabel("")
+        self.search_count.setObjectName("muted")
+        row.addWidget(self.search_count)
+        for text, slot in (("上一个", self.find_previous), ("下一个", self.find_next), ("关闭", self.close_search)):
+            button = QToolButton()
+            button.setText(text)
+            button.setObjectName("searchButton")
+            button.clicked.connect(slot)
+            row.addWidget(button)
+        self.search_bar.hide()
+        return self.search_bar
+
+    def eventFilter(self, obj, event):
+        if obj is getattr(self, "search_input", None) and event.type() == QEvent.KeyPress:
+            if event.key() == Qt.Key.Key_Escape:
+                self.close_search()
+                return True
+        return super().eventFilter(obj, event)
+
+    def open_search(self):
+        self.search_bar.show()
+        self.search_input.setFocus()
+        self.search_input.selectAll()
+        if self.search_input.text():
+            self.run_search()
+
+    def close_search(self):
+        self.search_bar.hide()
+        self.preview.setExtraSelections([])
+        self.preview.setFocus()
+
+    def find_next(self):
+        self.run_search(backwards=False)
+
+    def find_previous(self):
+        self.run_search(backwards=True)
+
+    def run_search(self, backwards=False):
+        needle = self.search_input.text()
+        if not needle:
+            self.preview.setExtraSelections([])
+            self.search_count.setText("")
+            return
+        flags = QTextDocument.FindFlag.FindBackward if backwards else QTextDocument.FindFlag(0)
+        if not self.preview.find(needle, flags):
+            cursor = self.preview.textCursor()
+            cursor.movePosition(
+                QTextCursor.MoveOperation.End if backwards else QTextCursor.MoveOperation.Start
+            )
+            self.preview.setTextCursor(cursor)
+            if not self.preview.find(needle, flags):
+                self.search_count.setText("无匹配")
+                return
+        total = self.highlight_matches(needle)
+        self.search_count.setText(f"共 {total} 处" if total else "无匹配")
+
+    def highlight_matches(self, needle):
+        selections = []
+        cursor = QTextCursor(self.preview.document())
+        background = QColor("#7A5C00" if self.dark_mode else "#FFE08A")
+        foreground = QColor("#FFF3C4" if self.dark_mode else "#1D1D1F")
+        while True:
+            cursor = self.preview.document().find(needle, cursor)
+            if cursor.isNull():
+                break
+            selection = QTextEdit.ExtraSelection()
+            selection.cursor = cursor
+            fmt = QTextCharFormat()
+            fmt.setBackground(background)
+            fmt.setForeground(foreground)
+            selection.format = fmt
+            selections.append(selection)
+            if len(selections) >= 2000:
+                break
+        self.preview.setExtraSelections(selections)
+        return len(selections)
+
     def mode_button(self, text, checked=False):
         button = QPushButton(text)
         button.setCheckable(True)
@@ -531,10 +846,13 @@ class MarkdownViewerQt(QMainWindow):
         file_menu.addActions([open_action, reload_action])
         file_menu.addSeparator()
         file_menu.addAction(QAction("退出", self, shortcut="Alt+F4", triggered=self.close))
+        edit_menu = self.menuBar().addMenu("编辑")
+        edit_menu.addAction(QAction("查找", self, shortcut="Ctrl+F", triggered=self.open_search))
         view_menu = self.menuBar().addMenu("视图")
+        self.toc_action = QAction("显示目录", self, triggered=self.toggle_toc)
         self.source_action = QAction("隐藏源码栏", self, triggered=self.toggle_source)
         self.sidebar_action = QAction("隐藏翻译栏", self, triggered=self.toggle_sidebar)
-        view_menu.addActions([self.source_action, self.sidebar_action])
+        view_menu.addActions([self.toc_action, self.source_action, self.sidebar_action])
         view_menu.addSeparator()
         self.theme_action = QAction("深色模式", self, checkable=True)
         self.theme_action.setChecked(self.dark_mode)
@@ -554,6 +872,7 @@ class MarkdownViewerQt(QMainWindow):
                 "field_hover": "#3A3A3C", "mode": "#3A3A3C", "mode_hover": "#48484A", "mode_checked": "#344B67",
                 "brand": "#0A84FF", "brand_hover": "#409CFF", "brand_pressed": "#006EDB", "progress": "#1D3D62",
                 "success": "#30D158", "scroll": "rgba(235,235,245,0.30)", "scroll_hover": "rgba(235,235,245,0.52)",
+                "code_bg": "#232325",
             }
         else:
             colors = {
@@ -562,17 +881,22 @@ class MarkdownViewerQt(QMainWindow):
                 "field_hover": "#FFFFFF", "mode": "#E2E2E7", "mode_hover": "#D7D7DD", "mode_checked": "#FFFFFF",
                 "brand": "#007AFF", "brand_hover": "#0A84FF", "brand_pressed": "#006EDB", "progress": "#DDEBFF",
                 "success": "#34C759", "scroll": "rgba(60,60,67,0.28)", "scroll_hover": "rgba(60,60,67,0.46)",
+                "code_bg": "#F4F4F6",
             }
         self.follow.set_dark_mode(self.dark_mode)
         markdown_style = f"""
             body {{ color: {colors['text']}; background: transparent; font-family: 'Microsoft YaHei UI', 'Segoe UI'; line-height: 1.65; }}
             a {{ color: {colors['brand']}; }}
-            code {{ background: {colors['mode']}; border-radius: 4px; padding: 2px 4px; }}
-            pre {{ background: {colors['mode']}; border: 1px solid {colors['border']}; border-radius: 8px; padding: 10px; }}
+            p, li, td, th {{ color: {colors['text']}; }}
+            code {{ color: {colors['text']}; background: {colors['mode']}; border-radius: 4px; padding: 2px 4px; font-family: 'Cascadia Mono', Consolas, monospace; }}
+            pre {{ color: {colors['text']}; background: {colors['code_bg']}; border: 1px solid {colors['border']}; border-radius: 8px; padding: 10px; margin-top: 8px; margin-bottom: 8px; line-height: 1.0; }}
+            pre code {{ color: {colors['text']}; background: transparent; padding: 0; }}
             blockquote {{ color: {colors['muted']}; border-left: 3px solid {colors['brand']}; margin-left: 0; padding-left: 10px; }}
             table {{ border-collapse: collapse; }}
             th, td {{ border: 1px solid {colors['border']}; padding: 6px; }}
             th {{ background: {colors['mode']}; }}
+            h1, h2, h3, h4, h5, h6 {{ color: {colors['text']}; }}
+            hr {{ border: 1px solid {colors['border']}; }}
         """
         for browser in (self.preview, self.translation):
             browser.document().setDefaultStyleSheet(markdown_style)
@@ -618,9 +942,23 @@ class MarkdownViewerQt(QMainWindow):
             QLineEdit:focus, QComboBox:focus {{ border: 2px solid {colors['brand']}; }}
             QPushButton#primary {{ background: {colors['brand']}; color: white; border: none; border-radius: 7px; padding: 8px 17px; }}
             QToolTip {{ background: {colors['menu']}; color: {colors['text']}; border: 1px solid {colors['border']}; padding: 4px; }}
+            #tocPane {{ background: transparent; border: none; color: {colors['text']}; outline: none; padding: 2px; }}
+            #tocPane::item {{ color: {colors['text']}; padding: 3px 2px; border-radius: 6px; }}
+            #tocPane::item:hover {{ background: {colors['mode']}; }}
+            #tocPane::item:selected {{ background: {colors['brand']}; color: white; }}
+            #searchBar {{ background: transparent; }}
+            #searchInput {{ background: {colors['panel']}; color: {colors['text']}; border: 1px solid {colors['border']}; border-radius: 9px; padding: 5px 9px; }}
+            #searchInput:focus {{ border: 1px solid {colors['brand']}; }}
+            #searchButton {{ border: 1px solid {colors['border']}; background: {colors['panel']}; color: {colors['text']}; border-radius: 8px; padding: 4px 9px; }}
+            #searchButton:hover {{ background: {colors['field_hover']}; }}
         """)
         self.source.set_gutter_color(colors["muted"])
         self.apply_window_chrome()
+        # Re-render so already-loaded content picks up the new palette.
+        if getattr(self, "current_markdown", None) is not None:
+            self.render_preview()
+        if getattr(self, "translation_html", ""):
+            self.translation.setHtml(self.translation_html)
 
     def apply_window_chrome(self):
         """Keep the native Windows title bar aligned with the selected theme."""
@@ -673,19 +1011,80 @@ class MarkdownViewerQt(QMainWindow):
     def open_path(self, filename):
         try:
             path = Path(filename)
-            self.set_markdown(path.read_text(encoding="utf-8"))
-            self.current_path = path
-            self.status.setText(f"已打开：{path.name}")
+            text = path.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError) as exc:
             QMessageBox.critical(self, APP_NAME, f"无法打开文件：\n{exc}")
+            return
+        self.current_path = path
+        self.set_markdown(text)
+        self.status.setText(f"已打开：{path.name}")
 
     def reload_file(self):
         if self.current_path:
             self.open_path(self.current_path)
 
     def set_markdown(self, value):
+        self.current_markdown = value
         self.source.setPlainText(value)
-        self.preview.setHtml(markdown_html(value))
+        self.render_preview()
+
+    def render_preview(self):
+        html, tokens = render_markdown(self.current_markdown or "", self.dark_mode)
+        base = QUrl()
+        if self.current_path:
+            base = QUrl.fromLocalFile(str(self.current_path.parent) + os.sep)
+        self.preview.document().setBaseUrl(base)
+        self.preview.setHtml(html)
+        self.preview.document().setBaseUrl(base)
+        self.build_toc(tokens)
+        if self.search_bar.isVisible() and self.search_input.text():
+            self.highlight_matches(self.search_input.text())
+
+    def build_toc(self, tokens):
+        self.toc.clear()
+        self.toc_width = self.toc_width or 200
+
+        def add(parent, items, depth=0):
+            for token in items:
+                item = QTreeWidgetItem([token.get("name", "")])
+                item.setData(0, Qt.ItemDataRole.UserRole, token.get("id", ""))
+                item.setToolTip(0, token.get("name", ""))
+                if parent is None:
+                    self.toc.addTopLevelItem(item)
+                else:
+                    parent.addChild(item)
+                if depth < 3:
+                    add(item, token.get("children") or [], depth + 1)
+
+        add(None, tokens or [])
+        self.toc.expandAll()
+
+    def jump_to_heading(self, item, _column=0):
+        anchor = item.data(0, Qt.ItemDataRole.UserRole)
+        if anchor:
+            self.preview.scrollToAnchor(anchor)
+
+    def handle_link(self, url):
+        if url.scheme() in ("http", "https", "mailto"):
+            QDesktopServices.openUrl(url)
+            return
+        fragment = url.fragment()
+        if fragment and not url.path() and not url.scheme():
+            self.preview.scrollToAnchor(fragment)
+            return
+        if url.isLocalFile() or url.scheme() == "":
+            target = Path(url.toLocalFile() if url.isLocalFile() else url.toString())
+            if not target.is_absolute() and self.current_path:
+                target = self.current_path.parent / target
+            if not target.exists():
+                self.status.setText(f"链接目标不存在：{target}")
+                return
+            if target.suffix.lower() in (".md", ".markdown", ".mdown", ".mkd"):
+                self.open_path(target)
+            else:
+                QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
+            return
+        QDesktopServices.openUrl(url)
 
     def load_settings(self):
         try:
@@ -693,13 +1092,30 @@ class MarkdownViewerQt(QMainWindow):
             settings["api_key"] = unprotect_secret(settings.get("api_key", ""))
             return settings
         except (OSError, json.JSONDecodeError):
-            return {"model": MODELS[0], "api_key": "", "theme": "light", "source_visible": False, "sidebar_visible": False}
+            return {
+                "model": MODELS[0],
+                "api_key": "",
+                "theme": "light",
+                "source_visible": False,
+                "sidebar_visible": False,
+                "toc_visible": False,
+                "target_language": LANGUAGES[0],
+            }
 
     def save_settings(self):
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)
         stored = dict(self.settings)
         stored["api_key"] = protect_secret(self.settings.get("api_key", ""))
-        CONFIG_PATH.write_text(json.dumps(stored, ensure_ascii=False, indent=2), encoding="utf-8")
+        temp = CONFIG_PATH.with_suffix(".tmp")
+        try:
+            temp.write_text(json.dumps(stored, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(temp, CONFIG_PATH)
+        except OSError:
+            pass
+
+    def remember_language(self, value):
+        self.settings["target_language"] = value
+        self.save_settings()
 
     def open_settings(self):
         dialog = SettingsDialog(self, self.settings)
@@ -709,7 +1125,12 @@ class MarkdownViewerQt(QMainWindow):
             self.status.setText("DeepSeek API 配置已保存")
 
     def translate_current(self):
-        if self.translation_worker and self.translation_worker.isRunning():
+        worker = self.translation_worker
+        if worker and worker.isRunning():
+            worker.cancel()
+            self.translate_button.setEnabled(False)
+            self.translation_state.setText("取消中")
+            self.status.setText("正在取消翻译…")
             return
         api_key = self.settings.get("api_key", "")
         if not api_key:
@@ -723,31 +1144,54 @@ class MarkdownViewerQt(QMainWindow):
         if not value:
             QMessageBox.information(self, APP_NAME, "请先在原文中选中要翻译的文字，或切换到“全文”。")
             return
-        self.translate_button.setEnabled(False)
+        self.translate_language = self.language_box.currentText()
+        chunks = text_chunks(value)
         self.translation_state.setText("翻译中")
         self.progress_label.setText("翻译中...")
         self.progress_label.show()
-        self.progress.setRange(0, max(1, len(text_chunks(value))))
+        self.progress.setRange(0, max(1, len(chunks)))
         self.progress.setValue(0)
         self.progress.show()
+        self.translate_button.setText("取消翻译")
+        self.translate_button.setEnabled(True)
         quality = "快速翻译" if self.fast_button.isChecked() else "精翻"
-        self.translation_worker = TranslationWorker(text_chunks(value), "中文（简体）", api_key, self.settings.get("model", MODELS[0]), quality)
+        cache = TranslationCache(CONFIG_DIR / "translation-cache.json")
+        self.translation_worker = TranslationWorker(
+            chunks,
+            self.translate_language,
+            api_key,
+            self.settings.get("model", MODELS[0]),
+            quality,
+            cache,
+        )
         self.translation_worker.progress.connect(self.update_progress)
         self.translation_worker.completed.connect(self.translation_done)
         self.translation_worker.failed.connect(self.translation_failed)
+        self.translation_worker.cancelled.connect(self.translation_cancelled)
         self.translation_worker.start()
 
     def update_progress(self, done, total):
         self.progress.setRange(0, total)
         self.progress.setValue(done)
-        self.progress_label.setText("翻译中..." if total == 1 else f"正在翻译 第 {done}/{total} 段")
+        self.progress_label.setText("翻译中..." if total == 1 else f"正在翻译 {done}/{total} 段")
 
     def translation_done(self, value):
-        self.translation.setHtml(markdown_html(value))
-        self.translation_state.setText("已翻译为中文（简体）")
+        html = markdown_html(value, self.dark_mode)
+        self.translation_html = html
+        self.translation.setHtml(html)
+        self.translation_state.setText(f"已翻译为{self.translate_language}")
         self.status.setText("翻译完成")
         self.progress.setValue(self.progress.maximum())
         self.progress_label.setText("翻译完成")
+        self.translate_button.setText("翻译")
+        self.translate_button.setEnabled(True)
+
+    def translation_cancelled(self):
+        self.translation_state.setText("已取消")
+        self.status.setText("翻译已取消")
+        self.progress.hide()
+        self.progress_label.hide()
+        self.translate_button.setText("翻译")
         self.translate_button.setEnabled(True)
 
     def translation_failed(self, message):
@@ -756,22 +1200,60 @@ class MarkdownViewerQt(QMainWindow):
         self.status.setText("翻译失败")
         self.progress.hide()
         self.progress_label.hide()
+        self.translate_button.setText("翻译")
         self.translate_button.setEnabled(True)
 
+    def closeEvent(self, event):
+        worker = self.translation_worker
+        if worker and worker.isRunning():
+            worker.cancel()
+            if not worker.wait(2500):
+                worker.terminate()
+                worker.wait(1000)
+        super().closeEvent(event)
+
     def apply_pane_visibility(self, persist=False):
+        self.set_toc_visible(self.toc_visible, persist=persist)
         self.set_source_visible(self.source_visible, persist=persist)
         self.set_sidebar_visible(self.sidebar_visible, persist=persist)
 
-    def set_source_visible(self, visible, persist=False):
+    def resize_content_pane(self, widget, width):
+        sizes = self.content_splitter.sizes()
+        index = self.content_splitter.indexOf(widget)
+        preview_index = self.content_splitter.indexOf(self.preview)
+        if index < 0 or preview_index < 0:
+            return
+        total = sum(sizes) or self.content_splitter.width() or 1000
+        sizes[index] = width
+        overflow = total - sum(sizes)
+        sizes[preview_index] = max(1, sizes[preview_index] + overflow)
+        self.content_splitter.setSizes(sizes)
+
+    def set_toc_visible(self, visible, persist=False):
+        index = self.content_splitter.indexOf(self.toc)
         if visible:
-            self.source.show()
-            total = self.content_splitter.width() or sum(self.content_splitter.sizes()) or 1000
-            width = self.source_width or max(320, total // 3)
-            self.content_splitter.setSizes([width, max(1, total - width)])
+            self.toc.show()
+            self.resize_content_pane(self.toc, self.toc_width or 200)
         else:
             sizes = self.content_splitter.sizes()
-            if sizes and sizes[0] > 0:
-                self.source_width = sizes[0]
+            if index >= 0 and sizes[index] > 0:
+                self.toc_width = sizes[index]
+            self.toc.hide()
+        self.toc_visible = visible
+        self.toc_action.setText("隐藏目录" if visible else "显示目录")
+        if persist:
+            self.settings["toc_visible"] = visible
+            self.save_settings()
+
+    def set_source_visible(self, visible, persist=False):
+        index = self.content_splitter.indexOf(self.source)
+        if visible:
+            self.source.show()
+            self.resize_content_pane(self.source, int(self.source_width or 0) or 340)
+        else:
+            sizes = self.content_splitter.sizes()
+            if index >= 0 and sizes[index] > 0:
+                self.source_width = sizes[index]
             self.source.hide()
         self.source_visible = visible
         self.source_action.setText("隐藏源码栏" if visible else "显示源码栏")
@@ -805,6 +1287,9 @@ class MarkdownViewerQt(QMainWindow):
 
     def toggle_source(self):
         self.set_source_visible(not self.source_visible, persist=True)
+
+    def toggle_toc(self):
+        self.set_toc_visible(not self.toc_visible, persist=True)
 
 
 def main():
