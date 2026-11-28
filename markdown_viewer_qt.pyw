@@ -387,7 +387,7 @@ class MarkdownViewerQt(QMainWindow):
         self.sidebar_visible = bool(self.settings.get("sidebar_visible", False))
         self.panes_applied = False
         self.dark_mode = self.settings.get("theme", "light") == "dark"
-        self.setWindowTitle(f"{APP_NAME} Qt Preview")
+        self.setWindowTitle(APP_NAME)
         self.setMinimumSize(1040, 660)
         self.resize(1320, 820)
         if ICON_PATH.exists():
