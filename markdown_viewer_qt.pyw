@@ -21,6 +21,8 @@ from pygments import highlight as pygments_highlight
 from pygments.formatters import HtmlFormatter
 from pygments.lexers import TextLexer, get_lexer_by_name
 from pygments.util import ClassNotFound
+
+import llm_providers as llm
 from PySide6.QtCore import (
     Property,
     QEasingCurve,
@@ -93,7 +95,10 @@ ICON_PATH = asset_path("markdown-viewer.ico")
 CONFIG_DIR = Path(os.environ.get("APPDATA", str(APP_DIR))) / "MarkdownViewer"
 CONFIG_PATH = CONFIG_DIR / "settings.json"
 DEEPSEEK_URL = "https://api.deepseek.com/chat/completions"
-MODELS = ("deepseek-v4-flash", "deepseek-v4-pro")
+LEGACY_MODELS = {
+    "deepseek-v4-flash": "deepseek-chat",
+    "deepseek-v4-pro": "deepseek-reasoner",
+}
 LANGUAGES = ("中文（简体）", "英语", "日语", "韩语", "法语", "德语", "西班牙语", "俄语")
 
 COLORS = {
@@ -201,7 +206,8 @@ def unprotect_secret(value):
     try:
         raw = base64.b64decode(value)
     except Exception:
-        return ""
+        text = value.strip()
+        return text if text.isprintable() else ""
     if sys.platform != "win32":
         try:
             return raw.decode("utf-8")
@@ -211,7 +217,12 @@ def unprotect_secret(value):
     input_blob = DataBlob(len(raw), ctypes.cast(input_buffer, ctypes.POINTER(ctypes.c_ubyte)))
     output_blob = DataBlob()
     if not ctypes.windll.crypt32.CryptUnprotectData(ctypes.byref(input_blob), None, None, None, None, 0, ctypes.byref(output_blob)):
-        return ""
+        # Hand-edited or legacy plain-text keys still work.
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return ""
+        return text if text.isprintable() else ""
     try:
         return ctypes.string_at(output_blob.pbData, output_blob.cbData).decode("utf-8")
     except UnicodeDecodeError:
@@ -427,12 +438,11 @@ class TranslationWorker(QThread):
     MAX_WORKERS = 3
     RETRIES = 3
 
-    def __init__(self, chunks, language, api_key, model, quality, cache=None):
+    def __init__(self, chunks, language, config, quality, cache=None):
         super().__init__()
         self.chunks = chunks
         self.language = language
-        self.api_key = api_key
-        self.model = model
+        self.config = dict(config)
         self.quality = quality
         self.cache = cache
         self.stop_requested = False
@@ -474,7 +484,9 @@ class TranslationWorker(QThread):
     def translate_chunk(self, value):
         key = None
         if self.cache is not None:
-            key = TranslationCache.key(self.language, self.model, self.quality, value)
+            key = TranslationCache.key(
+                self.language, self.config.get("model", ""), self.quality, value
+            )
             cached = self.cache.get(key)
             if cached:
                 return cached
@@ -491,12 +503,9 @@ class TranslationWorker(QThread):
                 raise RuntimeError("已取消")
             try:
                 return self.request(value)
-            except urllib.error.HTTPError as exc:
-                if exc.code not in (429, 500, 502, 503, 504):
-                    detail = exc.read().decode("utf-8", errors="replace")
-                    raise RuntimeError(detail or f"HTTP Error {exc.code}") from exc
-                last_error = f"HTTP {exc.code}"
-            except (urllib.error.URLError, TimeoutError) as exc:
+            except llm.ApiError as exc:
+                if exc.status not in (0, 429, 500, 502, 503, 504):
+                    raise RuntimeError(str(exc)) from exc
                 last_error = str(exc)
             if attempt < self.RETRIES - 1:
                 time.sleep(delay)
@@ -511,53 +520,121 @@ class TranslationWorker(QThread):
             if fast
             else "You are a professional translator. Preserve Markdown structure, terminology, tone, and formatting. Return only the translation."
         )
-        payload = {
-            "model": self.model,
-            "messages": [
+        return llm.chat(
+            self.config.get("provider", llm.DEFAULT_PROVIDER),
+            self.config.get("api_key", ""),
+            self.config.get("model", ""),
+            [
                 {"role": "system", "content": system},
                 {"role": "user", "content": f"Translate the following Markdown into {self.language}:\n\n{value}"},
             ],
-            "temperature": 0.1 if fast else 0.3,
-            "thinking": {"type": "disabled" if fast else "enabled"},
-        }
-        request = urllib.request.Request(
-            DEEPSEEK_URL,
-            data=json.dumps(payload).encode("utf-8"),
-            headers={"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"},
-            method="POST",
+            temperature=0.1 if fast else 0.3,
+            thinking=not fast,
+            base_url=self.config.get("base_url", ""),
+            proxy_mode=self.config.get("proxy_mode", "system"),
+            proxy_url=self.config.get("proxy_url", ""),
+            timeout=50,
         )
-        with urllib.request.urlopen(request, timeout=50) as response:
-            result = json.loads(response.read().decode("utf-8"))
-        return result["choices"][0]["message"]["content"].strip()
+
+
+class PingWorker(QThread):
+    done = Signal(bool, str)
+
+    def __init__(self, config):
+        super().__init__()
+        self.config = config
+
+    def run(self):
+        try:
+            text = llm.ping(
+                self.config["provider"],
+                self.config.get("api_key", ""),
+                self.config.get("model", ""),
+                base_url=self.config.get("base_url", ""),
+                proxy_mode=self.config.get("proxy_mode", "system"),
+                proxy_url=self.config.get("proxy_url", ""),
+            )
+            self.done.emit(True, text.strip()[:40] or "连接正常")
+        except Exception as exc:  # noqa: BLE001 - shown verbatim to the user
+            self.done.emit(False, str(exc)[:160])
 
 
 class SettingsDialog(QDialog):
     def __init__(self, parent, values):
         super().__init__(parent)
-        self.setWindowTitle("DeepSeek API 配置")
+        self.setWindowTitle("模型与 API 配置")
         self.setModal(True)
-        self.setMinimumWidth(460)
+        self.setMinimumWidth(560)
+        self.saved = {key: dict(entry) for key, entry in (values.get("providers") or {}).items()}
+        self.provider_key = values.get("provider", llm.DEFAULT_PROVIDER)
+        self.proxy = dict(values.get("proxy") or {})
+        self.ping_worker = None
+        self.loading = False
+
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(24, 24, 24, 24)
-        layout.setSpacing(12)
-        title = QLabel("DeepSeek API 配置")
+        layout.setContentsMargins(24, 22, 24, 20)
+        layout.setSpacing(9)
+        title = QLabel("模型与 API 配置")
         title.setObjectName("dialogTitle")
         layout.addWidget(title)
-        layout.addWidget(QLabel("API Key"))
-        self.key = QLineEdit(values.get("api_key", ""))
-        self.key.setEchoMode(QLineEdit.EchoMode.Password)
-        self.key.setPlaceholderText("请输入您的 DeepSeek API Key (sk-...)")
-        layout.addWidget(self.key)
-        layout.addWidget(QLabel("默认模型"))
-        self.model = QComboBox()
-        self.model.addItem("deepseek-v4-flash  ⚡", MODELS[0])
-        self.model.addItem("deepseek-v4-pro  🧠", MODELS[1])
-        self.model.setCurrentIndex(max(0, self.model.findData(values.get("model", MODELS[0]))))
-        layout.addWidget(self.model)
+        subtitle = QLabel("每个服务商各自保存 Key / Base URL / 模型，切换后互不影响。")
+        subtitle.setObjectName("muted")
+        subtitle.setWordWrap(True)
+        layout.addWidget(subtitle)
+
+        layout.addWidget(QLabel("服务商"))
+        self.provider_box = QComboBox()
+        for provider in llm.PROVIDERS:
+            self.provider_box.addItem(provider.label, provider.key)
+        self.provider_box.setCurrentIndex(max(0, self.provider_box.findData(self.provider_key)))
+        layout.addWidget(self.provider_box)
+
         layout.addWidget(QLabel("Base URL"))
-        base = QLineEdit("https://api.deepseek.com")
-        base.setReadOnly(True)
-        layout.addWidget(base)
+        self.base = QLineEdit()
+        layout.addWidget(self.base)
+
+        self.key_label = QLabel("API Key")
+        layout.addWidget(self.key_label)
+        self.key = QLineEdit()
+        self.key.setEchoMode(QLineEdit.EchoMode.Password)
+        layout.addWidget(self.key)
+
+        layout.addWidget(QLabel("模型（可直接输入）"))
+        self.model = QComboBox()
+        self.model.setEditable(True)
+        layout.addWidget(self.model)
+
+        self.note = QLabel("")
+        self.note.setObjectName("muted")
+        self.note.setWordWrap(True)
+        layout.addWidget(self.note)
+
+        test_row = QHBoxLayout()
+        self.test_button = QPushButton("测试连接")
+        self.test_button.clicked.connect(self.run_ping)
+        test_row.addWidget(self.test_button)
+        self.test_status = QLabel("")
+        self.test_status.setObjectName("muted")
+        self.test_status.setWordWrap(True)
+        test_row.addWidget(self.test_status, 1)
+        layout.addLayout(test_row)
+
+        divider = QFrame()
+        divider.setObjectName("divider")
+        divider.setFrameShape(QFrame.Shape.HLine)
+        layout.addWidget(divider)
+
+        layout.addWidget(QLabel("网络代理"))
+        self.proxy_box = QComboBox()
+        self.proxy_box.addItem("跟随系统代理", "system")
+        self.proxy_box.addItem("直连（不使用代理）", "direct")
+        self.proxy_box.addItem("自定义代理", "custom")
+        self.proxy_box.setCurrentIndex(max(0, self.proxy_box.findData(self.proxy.get("mode", "system"))))
+        layout.addWidget(self.proxy_box)
+        self.proxy_url = QLineEdit(self.proxy.get("url") or "http://127.0.0.1:7890")
+        layout.addWidget(self.proxy_url)
+        self.proxy_box.currentIndexChanged.connect(self.sync_proxy_state)
+
         buttons = QHBoxLayout()
         buttons.addStretch()
         cancel = QPushButton("关闭")
@@ -569,8 +646,85 @@ class SettingsDialog(QDialog):
         buttons.addWidget(save)
         layout.addLayout(buttons)
 
+        self.provider_box.currentIndexChanged.connect(self.switch_provider)
+        self.load_provider(self.provider_key)
+        self.sync_proxy_state()
+
+    def load_provider(self, key):
+        self.loading = True
+        provider = llm.provider_of(key)
+        entry = self.saved.setdefault(key, {})
+        self.base.setText(entry.get("base_url") or provider.default_base)
+        self.key.setText(entry.get("api_key", ""))
+        self.key.setEnabled(provider.needs_key)
+        self.key.setPlaceholderText("粘贴 API Key" if provider.needs_key else "该服务商无需 Key")
+        self.model.clear()
+        self.model.addItems([name for name in provider.models if name])
+        self.model.setCurrentText(entry.get("model") or (provider.models[0] if provider.models else ""))
+        note = provider.note
+        if provider.supports_thinking:
+            note = f"{note} · 精翻档会开启 thinking" if note else "精翻档会开启 thinking"
+        self.note.setText(note)
+        self.test_status.setText("")
+        self.loading = False
+
+    def store_provider(self, key):
+        self.saved.setdefault(key, {}).update(
+            {
+                "base_url": self.base.text().strip(),
+                "api_key": self.key.text().strip(),
+                "model": self.model.currentText().strip(),
+            }
+        )
+
+    def switch_provider(self, _index):
+        if self.loading:
+            return
+        self.store_provider(self.provider_key)
+        self.provider_key = self.provider_box.currentData()
+        self.load_provider(self.provider_key)
+
+    def sync_proxy_state(self, _index=0):
+        self.proxy_url.setEnabled(self.proxy_box.currentData() == "custom")
+
+    def run_ping(self):
+        self.store_provider(self.provider_key)
+        entry = self.saved[self.provider_key]
+        provider = llm.provider_of(self.provider_key)
+        if provider.needs_key and not entry.get("api_key"):
+            self.test_status.setText("请先填写 API Key")
+            return
+        if self.ping_worker and self.ping_worker.isRunning():
+            return
+        self.test_button.setEnabled(False)
+        self.test_status.setText("测试中…")
+        self.ping_worker = PingWorker(
+            {
+                "provider": self.provider_key,
+                "api_key": entry.get("api_key", ""),
+                "model": entry.get("model", ""),
+                "base_url": entry.get("base_url", ""),
+                "proxy_mode": self.proxy_box.currentData(),
+                "proxy_url": self.proxy_url.text().strip(),
+            }
+        )
+        self.ping_worker.done.connect(self.on_ping_done)
+        self.ping_worker.start()
+
+    def on_ping_done(self, ok, message):
+        self.test_button.setEnabled(True)
+        self.test_status.setText(f"连接正常：{message}" if ok else f"失败：{message}")
+
     def values(self):
-        return {"api_key": self.key.text().strip(), "model": self.model.currentData()}
+        self.store_provider(self.provider_key)
+        return {
+            "provider": self.provider_key,
+            "providers": self.saved,
+            "proxy": {
+                "mode": self.proxy_box.currentData(),
+                "url": self.proxy_url.text().strip(),
+            },
+        }
 
 
 class MarkdownViewerQt(QMainWindow):
@@ -601,6 +755,7 @@ class MarkdownViewerQt(QMainWindow):
         self.apply_styles()
         self.set_markdown("")
         self.apply_pane_visibility()
+        self.refresh_model_hint()
         if initial_path:
             self.open_path(initial_path)
 
@@ -711,6 +866,13 @@ class MarkdownViewerQt(QMainWindow):
         self.language_box.currentTextChanged.connect(self.remember_language)
         language_row.addWidget(self.language_box, 1)
         side.addLayout(language_row)
+
+        self.model_hint = QPushButton("")
+        self.model_hint.setObjectName("modelHint")
+        self.model_hint.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.model_hint.setToolTip("点击修改模型与 API 配置")
+        self.model_hint.clicked.connect(self.open_settings)
+        side.addWidget(self.model_hint)
 
         self.translate_button = QPushButton("翻译")
         self.translate_button.setObjectName("translate")
@@ -859,7 +1021,7 @@ class MarkdownViewerQt(QMainWindow):
         self.theme_action.toggled.connect(self.set_dark_mode)
         view_menu.addAction(self.theme_action)
         settings_menu = self.menuBar().addMenu("设置")
-        settings_menu.addAction(QAction("DeepSeek API 配置...", self, triggered=self.open_settings))
+        settings_menu.addAction(QAction("模型与 API 配置...", self, triggered=self.open_settings))
         tools = self.menuBar().addMenu("工具")
         tools.addAction(QAction("开始翻译", self, shortcut="Ctrl+T", triggered=self.translate_current))
         tools.addAction(QAction("复制译文", self, triggered=lambda: QApplication.clipboard().setText(self.translation.toPlainText())))
@@ -951,6 +1113,8 @@ class MarkdownViewerQt(QMainWindow):
             #searchInput:focus {{ border: 1px solid {colors['brand']}; }}
             #searchButton {{ border: 1px solid {colors['border']}; background: {colors['panel']}; color: {colors['text']}; border-radius: 8px; padding: 4px 9px; }}
             #searchButton:hover {{ background: {colors['field_hover']}; }}
+            #modelHint {{ border: none; background: transparent; color: {colors['muted']}; text-align: left; padding: 2px 1px; font-size: 9pt; }}
+            #modelHint:hover {{ color: {colors['brand_hover']}; }}
         """)
         self.source.set_gutter_color(colors["muted"])
         self.apply_window_chrome()
@@ -1089,29 +1253,68 @@ class MarkdownViewerQt(QMainWindow):
     def load_settings(self):
         try:
             settings = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-            settings["api_key"] = unprotect_secret(settings.get("api_key", ""))
-            return settings
         except (OSError, json.JSONDecodeError):
-            return {
-                "model": MODELS[0],
-                "api_key": "",
-                "theme": "light",
-                "source_visible": False,
-                "sidebar_visible": False,
-                "toc_visible": False,
-                "target_language": LANGUAGES[0],
-            }
+            settings = {}
+
+        providers = settings.get("providers")
+        if not isinstance(providers, dict):
+            providers = {}
+
+        # Migrate the 0.1–0.3 single-provider layout into the provider map.
+        legacy_key = settings.pop("api_key", "")
+        legacy_model = settings.pop("model", "")
+        if legacy_key or legacy_model:
+            entry = providers.setdefault(llm.DEFAULT_PROVIDER, {})
+            if legacy_key:
+                entry.setdefault("api_key", legacy_key)
+            if legacy_model:
+                entry.setdefault("model", LEGACY_MODELS.get(legacy_model, legacy_model))
+
+        for entry in providers.values():
+            if isinstance(entry, dict):
+                entry["api_key"] = unprotect_secret(entry.get("api_key", ""))
+
+        settings["providers"] = providers
+        settings.setdefault("provider", llm.DEFAULT_PROVIDER)
+        settings.setdefault("proxy", {"mode": "system", "url": ""})
+        settings.setdefault("theme", "light")
+        settings.setdefault("source_visible", False)
+        settings.setdefault("sidebar_visible", False)
+        settings.setdefault("toc_visible", False)
+        settings.setdefault("target_language", LANGUAGES[0])
+        return settings
 
     def save_settings(self):
         CONFIG_DIR.mkdir(parents=True, exist_ok=True)
         stored = dict(self.settings)
-        stored["api_key"] = protect_secret(self.settings.get("api_key", ""))
+        stored["providers"] = {
+            key: {**entry, "api_key": protect_secret(entry.get("api_key", ""))}
+            for key, entry in (self.settings.get("providers") or {}).items()
+            if isinstance(entry, dict)
+        }
         temp = CONFIG_PATH.with_suffix(".tmp")
         try:
             temp.write_text(json.dumps(stored, ensure_ascii=False, indent=2), encoding="utf-8")
             os.replace(temp, CONFIG_PATH)
         except OSError:
             pass
+
+    def active_model(self):
+        """Provider config currently selected in settings."""
+        key = self.settings.get("provider", llm.DEFAULT_PROVIDER)
+        provider = llm.provider_of(key)
+        entry = (self.settings.get("providers") or {}).get(key) or {}
+        proxy = self.settings.get("proxy") or {}
+        return {
+            "provider": key,
+            "label": provider.label,
+            "api_key": entry.get("api_key", ""),
+            "model": entry.get("model") or (provider.models[0] if provider.models else ""),
+            "base_url": entry.get("base_url") or provider.default_base,
+            "proxy_mode": proxy.get("mode", "system"),
+            "proxy_url": proxy.get("url", ""),
+            "needs_key": provider.needs_key,
+        }
 
     def remember_language(self, value):
         self.settings["target_language"] = value
@@ -1122,7 +1325,15 @@ class MarkdownViewerQt(QMainWindow):
         if dialog.exec():
             self.settings.update(dialog.values())
             self.save_settings()
-            self.status.setText("DeepSeek API 配置已保存")
+            self.refresh_model_hint()
+            self.status.setText("模型与 API 配置已保存")
+
+    def refresh_model_hint(self):
+        config = self.active_model()
+        hint = f"{config['label']} · {config['model'] or '未指定模型'}"
+        if config["needs_key"] and not config["api_key"]:
+            hint += " · 未填 Key"
+        self.model_hint.setText(hint)
 
     def translate_current(self):
         worker = self.translation_worker
@@ -1132,11 +1343,11 @@ class MarkdownViewerQt(QMainWindow):
             self.translation_state.setText("取消中")
             self.status.setText("正在取消翻译…")
             return
-        api_key = self.settings.get("api_key", "")
-        if not api_key:
+        config = self.active_model()
+        if config["needs_key"] and not config["api_key"]:
             self.open_settings()
-            api_key = self.settings.get("api_key", "")
-            if not api_key:
+            config = self.active_model()
+            if config["needs_key"] and not config["api_key"]:
                 return
         selected = self.source.textCursor().selectedText().replace("\u2029", "\n").strip()
         full = self.source.toPlainText().strip()
@@ -1159,8 +1370,7 @@ class MarkdownViewerQt(QMainWindow):
         self.translation_worker = TranslationWorker(
             chunks,
             self.translate_language,
-            api_key,
-            self.settings.get("model", MODELS[0]),
+            config,
             quality,
             cache,
         )
