@@ -36,11 +36,13 @@
 
 ## 安装包
 
+下载：[Releases · Markdown Viewer](https://github.com/HyperF004/Markdown-Viewer/releases/latest)
+
 ```text
 release-qt\MarkdownViewerSetup.exe
 ```
 
-SHA-256：`779DDF8D3024FD1DA64C7885A8456A3DCF2E501E2C392A7F452C8DB5704541C5`
+SHA-256：`87474751938D3C06C9060F31C8036C92BA45713B43EDC3C257CE7079D49D299C`
 
 安装器使用独立的 App ID / ProgID（`MarkdownViewer` / `MarkdownViewer.Document`），默认安装到 `%LOCALAPPDATA%\Programs\Markdown Viewer`，并注册 `.md` `.markdown` `.mdown` `.mkd` 文件关联、桌面与开始菜单快捷方式。支持静默安装：
 
@@ -102,11 +104,13 @@ Dependencies: PySide6 6.11.1, Markdown 3.10.3.
 
 ## Installer
 
+Download: [Releases · Markdown Viewer](https://github.com/HyperF004/Markdown-Viewer/releases/latest)
+
 ```text
 release-qt\MarkdownViewerSetup.exe
 ```
 
-SHA-256: `779DDF8D3024FD1DA64C7885A8456A3DCF2E501E2C392A7F452C8DB5704541C5`
+SHA-256: `87474751938D3C06C9060F31C8036C92BA45713B43EDC3C257CE7079D49D299C`
 
 The installer uses its own App ID / ProgID (`MarkdownViewer` / `MarkdownViewer.Document`), installs to `%LOCALAPPDATA%\Programs\Markdown Viewer`, and registers `.md` `.markdown` `.mdown` `.mkd` file associations plus desktop and Start menu shortcuts. Silent install is supported:
 

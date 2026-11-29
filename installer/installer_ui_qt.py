@@ -19,7 +19,7 @@ APP_EXE = "MarkdownViewer.exe"
 APP_ID = "MarkdownViewer"
 PROG_ID = "MarkdownViewer.Document"
 PUBLISHER = "HyperF004"
-VERSION = "0.4.1"
+VERSION = "1.2.0"
 MARKER_FILE = ".markdown-viewer-install"
 EXTENSIONS = (".md", ".markdown", ".mdown", ".mkd")
 
